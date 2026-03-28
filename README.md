@@ -13,25 +13,16 @@ A desktop multiviewer application for monitoring multiple video streams simultan
 
 ## Requirements
 
-- Python 3.10+
+- [uv](https://docs.astral.sh/uv/) — handles Python and dependencies automatically
 - VLC media player installed on the system
-
-## Setup
-
-```bash
-python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-```
 
 ## Running
 
 ```bash
-source venv/bin/activate
-python3 multiviewer.py
+uv run multiviewer.py
 ```
 
-Or double-click `run_app.command` on macOS.
+Or double-click `run_app.command` on macOS. `uv` will install all dependencies on first run.
 
 ## Usage
 

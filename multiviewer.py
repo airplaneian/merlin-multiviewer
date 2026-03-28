@@ -1,16 +1,28 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "PyQt6",
+#     "PyQt6-WebEngine",
+#     "python-vlc",
+#     "pytz",
+#     "yt-dlp",
+# ]
+# ///
+
 import sys
 import os
 import json
-import re
+import threading
 from datetime import datetime
-from urllib.parse import urlparse, parse_qs, quote
+from urllib.parse import urlparse
 import pytz
+import yt_dlp
 import vlc
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QGridLayout,
                             QVBoxLayout, QHBoxLayout, QLabel, QFrame, QMenu,
                             QPushButton, QDialog, QLineEdit, QComboBox,
                             QMessageBox, QInputDialog, QStackedLayout, QLayout)
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QSize, QUrl, QPoint
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QSize, QPoint
 from PyQt6.QtGui import QAction, QColor, QPalette
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWebEngineCore import QWebEngineSettings, QWebEngineProfile, QWebEnginePage
@@ -51,29 +63,6 @@ def save_config(config):
             json.dump(config, f, indent=4)
     except OSError as e:
         QMessageBox.warning(None, "Save Error", f"Could not save configuration:\n{e}")
-
-# YouTube video ID pattern: 11 alphanumeric chars (plus - and _)
-_YT_VIDEO_ID_RE = re.compile(r'^[A-Za-z0-9_-]{11}$')
-
-def extract_youtube_video_id(url):
-    """Return the YouTube video ID from a watch or short URL, or None."""
-    try:
-        parsed = urlparse(url)
-    except ValueError:
-        return None
-
-    host = parsed.netloc.lower().lstrip("www.")
-
-    if host in ("youtube.com", "m.youtube.com"):
-        video_id = parse_qs(parsed.query).get("v", [None])[0]
-    elif host == "youtu.be":
-        video_id = parsed.path.lstrip("/").split("/")[0].split("?")[0]
-    else:
-        return None
-
-    if video_id and _YT_VIDEO_ID_RE.match(video_id):
-        return video_id
-    return None
 
 def is_youtube_url(url):
     try:
@@ -148,6 +137,8 @@ class AspectRatioLayout(QLayout):
 # --- Video Feed Widget ---
 class VideoFeed(QFrame):
     clicked = pyqtSignal(int)
+    _stream_ready = pyqtSignal(str)   # emitted from yt-dlp thread with resolved stream URL
+    _stream_error = pyqtSignal(str)   # emitted from yt-dlp thread on failure
 
     def __init__(self, feed_data, parent=None):
         super().__init__(parent)
@@ -235,6 +226,15 @@ class VideoFeed(QFrame):
 
         self.update_styles()
 
+        # Cross-thread signals for yt-dlp URL resolution
+        self._stream_ready.connect(self._on_stream_ready)
+        self._stream_error.connect(self._on_stream_error)
+
+        # Debounced timer so VLC rescales after resize events settle
+        self._vlc_fit_timer = QTimer(self)
+        self._vlc_fit_timer.setSingleShot(True)
+        self._vlc_fit_timer.timeout.connect(self._fit_vlc)
+
         QTimer.singleShot(200, self.attach_vlc)
         QTimer.singleShot(500, self.play_media)
 
@@ -276,38 +276,35 @@ class VideoFeed(QFrame):
         self.active_backend = 'none'
 
     def play_youtube(self, url):
+        # Show black VLC frame while yt-dlp resolves the stream URL in the background
         self.player.stop()
-        self.active_backend = 'web'
-        self.stack_layout.setCurrentWidget(self.web_view)
+        self.active_backend = 'vlc'
+        self.stack_layout.setCurrentWidget(self.vlc_frame)
 
-        video_id = extract_youtube_video_id(url)
+        def extract():
+            ydl_opts = {
+                'format': 'best[protocol=m3u8_native]/best[protocol=https]/best',
+                'quiet': True,
+                'no_warnings': True,
+            }
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                stream_url = info.get('url') or info.get('manifest_url', '')
+                if stream_url:
+                    self._stream_ready.emit(stream_url)
+                else:
+                    self._stream_error.emit("yt-dlp returned no playable URL.")
+            except Exception as e:
+                self._stream_error.emit(str(e))
 
-        if video_id:
-            is_muted = 1 if self.feed_data.get("muted", True) else 0
-            safe_id = quote(video_id, safe='')
-            html = f"""
-            <html>
-            <body style="margin:0;padding:0;background-color:black;overflow:hidden;">
-                <iframe
-                    width="100%"
-                    height="100%"
-                    src="https://www.youtube.com/embed/{safe_id}?autoplay=1&mute={is_muted}&controls=1&origin=https://youtube.com&enablejsapi=1"
-                    frameborder="0"
-                    allow="autoplay; encrypted-media; picture-in-picture"
-                    referrerpolicy="strict-origin-when-cross-origin"
-                    allowfullscreen
-                    style="position:absolute;top:0;left:0;width:100%;height:100%;"
-                ></iframe>
-            </body>
-            </html>
-            """
-            self.web_view.setHtml(html, QUrl("https://youtube.com"))
-        else:
-            QMessageBox.warning(
-                self,
-                "Invalid YouTube URL",
-                f"Could not extract a video ID from:\n{url}"
-            )
+        threading.Thread(target=extract, daemon=True).start()
+
+    def _on_stream_ready(self, stream_url):
+        self.play_vlc(stream_url)
+
+    def _on_stream_error(self, message):
+        QMessageBox.warning(self, "YouTube Error", f"Could not load stream:\n{message}")
 
     def play_vlc(self, url):
         self.web_view.stop()
@@ -323,6 +320,19 @@ class VideoFeed(QFrame):
         self.player.set_media(media)
         self.player.play()
         self.set_mute(self.feed_data.get("muted", True))
+
+        # VLC won't auto-fit until told to; defer until it has started rendering
+        QTimer.singleShot(300, self._fit_vlc)
+
+    def _fit_vlc(self):
+        if self.active_backend == 'vlc' and self.vlc_attached:
+            self.player.video_set_scale(0)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # Debounce: only call _fit_vlc once the resize has settled (50 ms)
+        if self.active_backend == 'vlc' and self.vlc_attached:
+            self._vlc_fit_timer.start(50)
 
     def set_mute(self, muted):
         self.feed_data["muted"] = muted
