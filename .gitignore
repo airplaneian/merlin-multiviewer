@@ -27,5 +27,5 @@ yarn-debug.log*
 # App runtime
 *.local
 
-# Claude Code
+# Local editor/assistant settings
 .claude/
