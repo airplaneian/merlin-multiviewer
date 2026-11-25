@@ -2,6 +2,8 @@
 
 A macOS multiviewer for watching many live streams at once: YouTube, Twitch, HDHomeRun TV tuners, IP cameras, and any HLS, RTSP, RTMP or SRT feed.
 
+![MERLIN showing a 3×3 wall of Bay Area TV channels, live web streams and cameras, with clocks along the top](docs/demo_image.jpeg)
+
 ## Features
 
 - Layouts: 1×1, 2×2, 3×3, 4×4, 1+5 and 1+7 (one large tile with smaller ones around it)
